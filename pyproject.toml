@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cli-code-chrysalis"
+version = "0.1.0"
+authors = [
+  { name="Expert Developer", email="dev@example.com" },
+]
+description = "A CLI tool for automated, reversible, and language-agnostic software refactoring."
+readme = "README.md"
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "pygls>=1.1.0",
+    "click>=8.1.0",
+    "rich>=13.0.0",
+    "GitPython>=3.1.0",
+    "networkx>=3.0",
+    "pyyaml>=6.0",
+    "jinja2>=3.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "black>=22.0.0",
+    "flake8>=5.0.0",
+    "mypy>=1.0.0",
+]
+
+[project.scripts]
+chrysalis = "chrysalis.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/example/cli-code-chrysalis"
+Issues = "https://github.com/example/cli-code-chrysalis/issues"
+
+[tool.black]
+line-length = 88
+target-version = ['py39']
+
+[tool.mypy]
+python_version = "3.9"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
