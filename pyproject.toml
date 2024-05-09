@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "cli-code-chrysalis"
 version = "0.1.0"
 authors = [
-  { name="Expert Developer", email="dev@example.com" },
+  { name="Chrysalis Team", email="dev@chrysalis.dev" },
 ]
 description = "A CLI tool for automated, reversible, and language-agnostic software refactoring."
 readme = "README.md"
@@ -17,37 +17,36 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "pygls>=1.1.0",
-    "click>=8.1.0",
-    "rich>=13.0.0",
-    "GitPython>=3.1.0",
-    "networkx>=3.0",
+    "click>=8.0",
+    "pygls>=0.13",
     "pyyaml>=6.0",
-    "jinja2>=3.1.0",
+    "gitpython>=3.1.20",
+    "networkx>=3.0",
+    "rich>=12.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-cov>=4.0.0",
-    "black>=22.0.0",
-    "flake8>=5.0.0",
+    "pytest>=7.0",
+    "black>=22.0",
+    "ruff>=0.0.261",
     "mypy>=1.0.0",
 ]
 
 [project.scripts]
 chrysalis = "chrysalis.cli:main"
 
-[project.urls]
-Homepage = "https://github.com/example/cli-code-chrysalis"
-Issues = "https://github.com/example/cli-code-chrysalis/issues"
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["chrysalis*"]
 
 [tool.black]
 line-length = 88
 target-version = ['py39']
 
+[tool.ruff]
+select = ["E", "F", "W", "C90"]
+line-length = 88
+
 [tool.mypy]
-python_version = "3.9"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
+ignore_missing_imports = true
