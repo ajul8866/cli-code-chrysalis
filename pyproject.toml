@@ -1,36 +1,27 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cli-code-chrysalis"
 version = "0.1.0"
 authors = [
-  { name="Chrysalis Team", email="dev@chrysalis.dev" },
+    { name = "Chrysalis Dev", email = "dev@chrysalis.cli" },
 ]
 description = "A CLI tool for automated, reversible, and language-agnostic software refactoring."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "click>=8.0",
-    "pygls>=0.13",
+    "click>=8.0.0",
+    "pygls>=0.11.0",
     "pyyaml>=6.0",
-    "gitpython>=3.1.20",
-    "networkx>=3.0",
-    "rich>=12.0",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=7.0",
-    "black>=22.0",
-    "ruff>=0.0.261",
-    "mypy>=1.0.0",
+    "gitpython>=3.1.0",
+    "rich>=12.0.0",
 ]
 
 [project.scripts]
@@ -39,14 +30,3 @@ chrysalis = "chrysalis.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["chrysalis*"]
-
-[tool.black]
-line-length = 88
-target-version = ['py39']
-
-[tool.ruff]
-select = ["E", "F", "W", "C90"]
-line-length = 88
-
-[tool.mypy]
-ignore_missing_imports = true
