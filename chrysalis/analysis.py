@@ -1,200 +1,192 @@
-import json
+"""Static analysis engine for code understanding and dependency mapping."""
+
+import ast
+import logging
 import os
-from typing import List, Dict, Any, Optional, Union
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
-try:
-    from pygls.server import LanguageServerProtocol
-    from pygls.lsp.methods import COMPLETION, INITIALIZE, INITIALIZED, TEXT_DOCUMENT_DID_OPEN, TEXT_DOCUMENT_DID_SAVE
-    from pygls.lsp.types import (InitializeParams, DidOpenTextDocumentParams,
-                                DidSaveTextDocumentParams, CompletionList,
-                                CompletionItem, CompletionItemKind)
-except ImportError:
-    # Fallback if pygls is not installed
-    LanguageServerProtocol = None
-    COMPLETION = 'textDocument/completion'
-    INITIALIZE = 'initialize'
-    INITIALIZED = 'initialized'
-    TEXT_DOCUMENT_DID_OPEN = 'textDocument/didOpen'
-    TEXT_DOCUMENT_DID_SAVE = 'textDocument/didSave'
-    InitializeParams = None
-    DidOpenTextDocumentParams = None
-    DidSaveTextDocumentParams = None
-    CompletionList = None
-    CompletionItem = None
-    CompletionItemKind = None
+from .config import AnalysisConfig
+from .lsp_client import ChrysalisLSPClient
+
+log = logging.getLogger(__name__)
 
 
-class RefactoringEngine:
-    """Core engine for performing static analysis and planning refactoring."""
+class DependencyNode:
+    """Represents a file, function, or class in the dependency graph."""
 
-    def __init__(self, lsp_command: Optional[List[str]] = None):
-        """
-        Initializes the refactoring engine.
+    def __init__(self, name: str, kind: str, file_path: str):
+        self.name: str = name
+        self.kind: str = kind  # 'file', 'function', 'class'
+        self.file_path: str = file_path
+        self.dependencies: Set["DependencyNode"] = set()
+        self.dependents: Set["DependencyNode"] = set()
 
-        Args:
-            lsp_command: The command to start the language server.
-                         e.g., ['pylsp', '--stdio'] for Python.
-        """
-        self.lsp_command = lsp_command
-        self._symbol_cache: Dict[str, List[Dict]] = {}
+    def __repr__(self) -> str:
+        return f"<Node {self.kind} '{self.name}' in {self.file_path}>"
 
-    def _start_lsp(self, file_path: str):
-        """Starts a language server process for a given file."""
-        if not self.lsp_command or not LanguageServerProtocol:
-            return None
+    def __hash__(self) -> int:
+        return hash((self.name, self.file_path))
 
-        # For now, we just create a mock protocol.
-        # In a real implementation, we'd spawn a subprocess and connect.
-        # print(f"[STUB] Would start LSP with command: {' '.join(self.lsp_command)} for {file_path}")
-        return LanguageServerProtocol(self.lsp_command)
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DependencyNode):
+            return NotImplemented
+        return self.name == other.name and self.file_path == other.file_path
 
-    def _get_language_from_path(self, path: str) -> Optional[str]:
-        """Determines the programming language from a file extension."""
-        _, ext = os.path.splitext(path)
-        lang_map = {
-            '.py': 'python',
-            '.js': 'javascript',
-            '.ts': 'typescript',
-            '.java': 'java',
-            '.cpp': 'cpp',
-            '.c': 'c',
-            # Add more mappings as needed
-        }
-        return lang_map.get(ext)
 
-    def analyze_file(self, file_path: str) -> Dict[str, Any]:
-        """
-        Analyzes a single file for symbols (functions, classes, etc.).
+class DependencyGraph:
+    """Manages the web of dependencies between different code elements."""
 
-        Returns:
-            A dictionary containing analysis results.
-        """
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-        except IOError as e:
-            print(f"Error reading file {file_path}: {e}")
-            return {'error': str(e), 'path': file_path}
-        except Exception as e:
-            print(f"An unexpected error occurred while reading {file_path}: {e}")
-            return {'error': f"Unexpected error: {str(e)}", 'path': file_path}
+    def __init__(self):
+        self.nodes: Dict[str, DependencyNode] = {}  # key: file_path
+        self.lookup: Dict[Tuple[str, str], DependencyNode] = {}  # key: (name, file_path)
 
-        lang = self._get_language_from_path(file_path)
+    def add_node(self, name: str, kind: str, file_path: str) -> DependencyNode:
+        key = (name, file_path)
+        if key in self.lookup:
+            return self.lookup[key]
+        
+        node = DependencyNode(name, kind, file_path)
+        self.lookup[key] = node
+        self.nodes[file_path] = node
+        return node
 
-        # This is a placeholder for actual LSP-based analysis.
-        # A real implementation would send a `textDocument/definition` or
-        # `textDocument/symbols` request to the LSP server.
-        analysis = {
-            'path': file_path,
-            'language': lang,
-            'symbols': self._find_symbols_stub(content)
-        }
-        return analysis
+    def add_dependency(self, from_node: DependencyNode, to_node: DependencyNode):
+        from_node.dependencies.add(to_node)
+        to_node.dependents.add(from_node)
 
-    def _find_symbols_stub(self, content: str) -> List[Dict]:
-        """
-        A very basic stub for finding function definitions in a file.
-        This replaces the need for a full LSP for initial setup.
-        """
-        import re
-        symbols = []
-        # Simple regex for function and class definitions
-        # This is highly naive and only works for a few languages.
-        func_regex = re.compile(r'^(def|function)\s+(\w+)\s*\(', re.MULTILINE)
-        class_regex = re.compile(r'^class\s+(\w+)', re.MULTILINE)
+    def find_node(self, name: str, file_path: Optional[str] = None) -> Optional[DependencyNode]:
+        if file_path:
+            return self.lookup.get((name, file_path))
+        
+        # Search all nodes if file_path is not specified
+        for (n, f), node in self.lookup.items():
+            if n == name:
+                return node
+        return None
 
-        for match in func_regex.finditer(content):
-            symbols.append({
-                'kind': 'function',
-                'name': match.group(2),
-                'line': content[:match.start()].count('\n') + 1,
-            })
-
-        for match in class_regex.finditer(content):
-            symbols.append({
-                'kind': 'class',
-                'name': match.group(1),
-                'line': content[:match.start()].count('\n') + 1,
-            })
-
-        return symbols
-
-    def get_callers(self, file_path: str, symbol_name: str) -> List[Dict]:
-        """
-        Finds all usages/callers of a given symbol in a file.
-
-        Returns:
-            A list of dictionaries, where each dict represents a caller site.
-        """
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-        except IOError as e:
-            print(f"Error reading file {file_path}: {e}")
-            return []
-        except Exception as e:
-            print(f"An unexpected error occurred while reading {file_path}: {e}")
-            return []
-
-        # Placeholder: Use a simple regex to find calls to the symbol.
-        # This is a very basic implementation.
-        callers = []
-        lines = content.splitlines()
-        for i, line in enumerate(lines):
-            if symbol_name in line: # Very naive check
-                # A better check would be for word boundaries, e.g. `\b{symbol_name}\b`
-                # and not preceded by `def` or `class`.
-                if f'def {symbol_name}' not in line and f'class {symbol_name}' not in line:
-                    callers.append({
-                        'file': file_path,
-                        'line': i + 1,
-                        'content': line.strip(),
-                    })
-        return callers
-
-    def build_dependency_graph(self, root_dir: str, entry_point: str, symbol_name: str) -> Dict[str, Any]:
-        """
-        Builds a dependency graph for a symbol starting from an entry point.
-
-        Returns:
-            A dictionary representing the graph.
-        """
-        graph = {'nodes': [], 'edges': []}
-        visited = set()
-        queue = [(entry_point, symbol_name)]
+    def get_impacted(self, node: DependencyNode) -> Set[DependencyNode]:
+        """Perform a breadth-first search to find all impacted nodes."""
+        visited: Set[DependencyNode] = set()
+        queue: List[DependencyNode] = [node]
 
         while queue:
-            file_path, current_symbol = queue.pop(0)
-            if (file_path, current_symbol) in visited:
+            current = queue.pop(0)
+            if current in visited:
                 continue
-            visited.add((file_path, current_symbol))
+            visited.add(current)
+            queue.extend(current.dependents - visited)
+            
+        return visited
 
-            analysis = self.analyze_file(file_path)
-            if 'error' in analysis:
-                continue
 
-            # Add the symbol to the graph nodes
-            graph['nodes'].append({
-                'id': f"{file_path}:{current_symbol}",
-                'file': file_path,
-                'symbol': current_symbol,
-                'language': analysis.get('language')
-            })
+class AnalysisEngine:
+    """Orchestrates static analysis using multiple techniques."""
 
-            # Find callers of the symbol
-            callers = self.get_callers(file_path, current_symbol)
-            for caller in callers:
-                # Find the symbol in the caller line
-                # This is a simplification. A real implementation would use
-                # LSP `textDocument/definition` to find the target symbol.
-                caller_symbol_name = None # Hard to determine without context or LSP
+    def __init__(self, root_path: Path, config: AnalysisConfig):
+        self.root_path = root_path
+        self.config = config
+        self._dependency_graph: Optional[DependencyGraph] = None
 
-                # For this example, we'll just link back to the file.
-                # A more advanced version would create nodes for each function in the call stack.
-                graph['edges'].append({
-                    'from': f"{caller['file']}:{caller_symbol_name or 'unknown'}",
-                    'to': f"{file_path}:{current_symbol}",
-                    'location': {'file': caller['file'], 'line': caller['line']}
-                })
+    def build_dependency_graph(self) -> DependencyGraph:
+        """Analyzes the project and builds the dependency graph."""
+        if self._dependency_graph:
+            return self._dependency_graph
 
+        log.info("Building dependency graph for %s", self.root_path)
+        graph = DependencyGraph()
+        
+        for file_path in self._get_source_files():
+            relative_path = os.path.relpath(file_path, self.root_path)
+            # Add file node
+            file_node = graph.add_node(relative_path, "file", relative_path)
+
+            try:
+                # Use AST for Python files
+                if file_path.suffix == ".py":
+                    self._parse_python_ast(file_path, graph, relative_path)
+                # Use LSP for other configured languages
+                else:
+                    self._parse_with_lsp(file_path, graph, relative_path)
+            except Exception as e:
+                log.error("Failed to analyze %s: %s", relative_path, e)
+                # Continue processing other files
+        
+        self._dependency_graph = graph
         return graph
+
+    def _get_source_files(self) -> List[Path]:
+        """Recursively finds all source files in the project."""
+        source_files = []
+        for ext in self.config.get_supported_extensions():
+            source_files.extend(self.root_path.rglob(f"*{ext}"))
+        return sorted(list(set(source_files))) # unique and sorted
+
+    def _parse_python_ast(self, file_path: Path, graph: DependencyGraph, relative_path: str):
+        """Parses a Python file using the `ast` module."""
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        
+        tree = ast.parse(source, filename=str(file_path))
+        
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                func_node = graph.add_node(node.name, "function", relative_path)
+                graph.add_dependency(graph.nodes[relative_path], func_node)
+            elif isinstance(node, ast.ClassDef):
+                class_node = graph.add_node(node.name, "class", relative_path)
+                graph.add_dependency(graph.nodes[relative_path], class_node)
+            
+            # Add imports as dependencies
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    dependency_name = alias.name
+                    dep_node = graph.add_node(dependency_name, "module", "") # External module
+                    graph.add_dependency(graph.nodes[relative_path], dep_node)
+
+    async def _parse_with_lsp(self, file_path: Path, graph: DependencyGraph, relative_path: str):
+        """Parses a non-Python file using its Language Server."""
+        client = ChrysalisLSPClient(str(file_path))
+        if not client.config:
+            log.warning("Skipping %s: no LSP configuration found.", relative_path)
+            return
+
+        try:
+            await client.start()
+            with open(file_path, "r", encoding="utf-8") as f:
+                await client.open_document(f.read())
+            
+            symbols = await client.get_symbols()
+            for symbol in symbols:
+                # Normalize symbol kinds
+                kind = "unknown"
+                if symbol.get("kind") == 12:  # Function
+                    kind = "function"
+                elif symbol.get("kind") == 5:  # Class
+                    kind = "class"
+                
+                name = symbol.get("name")
+                if name:
+                    symbol_node = graph.add_node(name, kind, relative_path)
+                    graph.add_dependency(graph.nodes[relative_path], symbol_node)
+        finally:
+            await client.shutdown()
+
+    def find_impacted_files(self, target_file: str, target_symbol: Optional[str] = None) -> Set[str]:
+        """Returns a set of file paths that might be impacted by a change."""
+        graph = self.build_dependency_graph()
+        node = graph.nodes.get(target_file)
+
+        if not node:
+            return set()
+        
+        if target_symbol:
+            symbol_node = graph.find_node(target_symbol, target_file)
+            if not symbol_node:
+                return set()
+            impacted_nodes = graph.get_impacted(symbol_node)
+        else:
+            # If no symbol, the whole file is the target
+            impacted_nodes = graph.get_impacted(node)
+
+        return {n.file_path for n in impacted_nodes if n.kind == 'file'}
