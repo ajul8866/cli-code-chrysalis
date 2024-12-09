@@ -1,39 +1,71 @@
 """Configuration management for Chrysalis."""
 
-import os
-from dataclasses import dataclass
-from typing import Optional
+import logging
+from pathlib import Path
+from typing import Dict, Optional
+
+import yaml
+
+log = logging.getLogger(__name__)
+
+# Define constants for built-in refactoring actions
+REFACTOR_RENAME = "rename"
+REFACTOR_EXTRACT_METHOD = "extract_method"
+REFACTOR_EXTRACT_VARIABLE = "extract_variable"
+
+SUPPORTED_ACTIONS = {
+    REFACTOR_RENAME,
+    REFACTOR_EXTRACT_METHOD,
+    REFACTOR_EXTRACT_VARIABLE,
+}
+
+DEFAULT_CONFIG = {
+    "git": {
+        "snapshot_on_refactor": True,
+    },
+    "preview": {
+        "enabled_by_default": False,
+    },
+}
 
 
-@dataclass
-class ChrysalisConfig:
-    """Configuration for Chrysalis CLI tool."""
+class Config:
+    """Manages configuration for the Chrysalis tool."""
 
-    # Git settings
-    repo_path: str = "."
-    snapshot_branch_prefix: str = "chrysalis/snapshot"
+    def __init__(self, config_path: Optional[Path] = None):
+        self.config_path = config_path or Path.cwd() / ".chrysalis.yml"
+        self._config: Dict = self._load_config()
 
-    # LSP settings
-    language_servers: dict = None
-    
-    # UI settings
-    preview_mode: bool = True
-    interactive_mode: bool = True
+    def _load_config(self) -> Dict:
+        """Loads configuration from a YAML file, falling back to defaults."""
+        if not self.config_path.exists():
+            log.debug(
+                "Config file not found at %s. Using defaults.", self.config_path
+            )
+            return DEFAULT_CONFIG
 
-    def __post_init__(self):
-        if self.language_servers is None:
-            self.language_servers = {}
+        try:
+            with open(self.config_path, "r") as f:
+                user_config = yaml.safe_load(f) or {}
+            # Merge user config with defaults, giving precedence to user
+            merged_config = {**DEFAULT_CONFIG, **user_config}
+            log.info("Loaded configuration from %s", self.config_path)
+            return merged_config
+        except Exception as e:
+            log.warning(
+                "Error loading config file %s: %s. Using defaults.",
+                self.config_path,
+                e,
+            )
+            return DEFAULT_CONFIG
 
-    @classmethod
-    def from_file(cls, config_path: Optional[str] = None) -> "ChrysalisConfig":
-        """Load configuration from a TOML file."""
-        # Placeholder for future implementation of loading from file
-        # For now, return default config
-        return cls()
-    
-    def get_language_server(self, language: str) -> Optional[str]:
-        """Get the language server command for a given language."""
-        return self.language_servers.get(language)
-
-# Global config instance
-CONFIG = ChrysalisConfig.from_file()
+    def get(self, key: str, default: Optional = None):
+        """Gets a configuration value using dot notation."""
+        keys = key.split(".")
+        value = self._config
+        for k in keys:
+            if isinstance(value, dict) and k in value:
+                value = value[k]
+            else:
+                return default
+        return value

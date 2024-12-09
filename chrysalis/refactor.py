@@ -1,113 +1,106 @@
-"""Core refactoring engine and transformation implementations."""
+"""Core refactoring logic for applying transformations."""
 
 import logging
-from difflib import unified_diff
-from typing import List, Dict, Any
+from pathlib import Path
+from typing import Dict, List, Optional, Union
 
-from .analysis import AnalysisEngine, Symbol
-from .git_utils import create_snapshot_commit
-from .config import Config
+from chrysalis.analysis import analyze_dependencies, RefactorAction
+from chrysalis.git_utils import create_commit
+from chrysalis.lsp_client import LSPClient
 
 log = logging.getLogger(__name__)
 
 
 class RefactorEngine:
-    """Manages the application of refactoring transformations."""
+    """The engine that executes refactoring actions."""
 
-    def __init__(self, analysis_engine: AnalysisEngine, config: Config):
-        self.analysis = analysis_engine
-        self.config = config
-
-    def preview_changes(self, transformations: List[Dict[str, Any]]) -> str:
-        """Generates a unified diff of all planned changes."""
-        diffs = []
-        for transform in transformations:
-            original_content = self._read_file(transform['uri'])
-            modified_content = self._apply_transformation(original_content, transform)
-            diff = unified_diff(
-                original_content.splitlines(keepends=True),
-                modified_content.splitlines(keepends=True),
-                fromfile=f"a/{transform['uri']}",
-                tofile=f"b/{transform['uri']}",
-                lineterm='',
-            )
-            diffs.append("\n".join(diff))
-        return "\n".join(diffs)
-
-    def apply_refactorings(
+    def __init__(
         self,
-        transformations: List[Dict[str, Any]],
-        commit_message: str = "chrysalis: apply refactorings"
-    ) -> bool:
-        """Applies a list of refactorings, with a pre-commit snapshot."""
-        if not self.config.dry_run:
-            log.info("Creating pre-refactor snapshot commit...")
-            create_snapshot_commit(self.config.repo_root, commit_message)
+        repo_path: Path,
+        lsp_client: LSPClient,
+    ):
+        self.repo_path = repo_path
+        self.lsp_client = lsp_client
 
-        log.info("Applying %d refactorings...", len(transformations))
-        try:
-            for transform in transformations:
-                if not self.config.dry_run:
-                    self._write_file(transform['uri'], transform['new_content'])
-                else:
-                    log.info("DRY RUN: Would write changes to %s", transform['uri'])
-            return True
-        except Exception as e:
-            log.error("Refactoring failed: %s", e)
-            # TODO: Implement rollback logic
-            return False
-
-    def _apply_transformation(self, content: str, transform: Dict[str, Any]) -> str:
-        """Applies a single transformation to the given content."""
-        # This is a placeholder for a real implementation.
-        # A real implementation would use an LSP to apply text edits.
-        # The `transform` dict would contain the LSP text edit objects.
-        log.debug("Applying transformation: %s", transform['type'])
-        # For now, just return the new content if it exists.
-        return transform.get('new_content', content)
-
-    def _read_file(self, uri: str) -> str:
-        """Reads file content from disk."""
-        path = self.analysis._uri_to_path(uri)
-        with open(path, 'r', encoding='utf-8') as f:
-            return f.read()
-
-    def _write_file(self, uri: str, content: str):
-        """Writes new content to the file."""
-        path = self.analysis._uri_to_path(uri)
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(content)
-
-
-class Transformation:
-    """Represents a single refactoring operation."""
-
-    def __init__(self, transform_type: str, params: Dict[str, Any]):
-        self.type = transform_type
-        self.params = params
-
-    # Static factory methods for common transformations
-    @staticmethod
-    def rename(old_name: str, new_name: str, symbol: Symbol) -> 'Transformation':
-        """Creates a 'rename' transformation."""
-        return Transformation(
-            "rename",
-            {
-                "old_name": old_name,
-                "new_name": new_name,
-                "symbol": symbol,
-            },
+    def _execute_action(self, action: RefactorAction) -> bool:
+        """Executes a single refactoring action via the LSP."""
+        log.info(
+            "Applying '%s' to '%s'",
+            action.action_type,
+            action.file_path.relative_to(self.repo_path),
         )
+        # In a real implementation, this would call the correct LSP method
+        # like textDocument/rename, textDocument/codeAction, etc.
+        # For now, we'll simulate success.
+        # actual_changes = self.lsp_client.apply_refactor(action)
+        # ...
+        return True
 
-    @staticmethod
-    def extract_method(
-        range: Dict[str, Any], new_name: str
-    ) -> 'Transformation':
-        """Creates an 'extract method' transformation."""
-        return Transformation(
-            "extract_method",
-            {
-                "range": range,
-                "new_name": new_name,
-            },
+    def execute(
+        self,
+        actions: List[RefactorAction],
+        commit_message: str,
+        preview: bool = False,
+        snapshot: bool = True,
+    ) -> Dict[str, bool]:
+        """
+        Executes a list of refactoring actions.
+
+        Args:
+            actions: A list of RefactorAction objects to apply.
+            commit_message: The message for the snapshot commit.
+            preview: If True, only generate a diff without applying changes.
+            snapshot: If True, create a git commit before applying changes.
+
+        Returns:
+            A dictionary mapping file paths to a boolean indicating
+            if the refactoring was successful for that file.
+        """
+        log.info("Starting refactoring process with %d actions.", len(actions))
+        results: Dict[str, bool] = {}
+
+        # 1. Analyze impact if actions aren't pre-analyzed
+        # This is a placeholder, as actions are assumed to be pre-analyzed for now.
+        log.debug("Performing dependency analysis...")
+        impacted_files = analyze_dependencies(
+            [Path(a.file_path) for a in actions], self.repo_path
         )
+        log.info("Refactoring will impact %d files.", len(impacted_files))
+
+        # 2. Generate preview diff if requested
+        if preview:
+            log.warning("Preview mode is not yet fully implemented.")
+            # TODO: Implement unified diff generation from planned changes
+            return {str(action.file_path): True for action in actions}
+
+        # 3. Create snapshot for rollback
+        if snapshot:
+            try:
+                create_commit(self.repo_path, commit_message)
+                log.info("Created snapshot commit for rollback.")
+            except Exception as e:
+                log.error("Failed to create snapshot commit: %s", e)
+                # Decide if we should abort or proceed without snapshot
+
+        # 4. Execute the actions
+        for action in actions:
+            try:
+                success = self._execute_action(action)
+                results[str(action.file_path)] = success
+                if not success:
+                    log.error(
+                        "Failed to apply action %s to %s",
+                        action.action_type,
+                        action.file_path,
+                    )
+            except Exception as e:
+                log.error(
+                    "Exception applying action %s to %s: %s",
+                    action.action_type,
+                    action.file_path,
+                    e,
+                )
+                results[str(action.file_path)] = False
+
+        log.info("Refactoring complete. Results: %s", results)
+        return results
