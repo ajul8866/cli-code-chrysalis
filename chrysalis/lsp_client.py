@@ -1,161 +1,270 @@
-"""Language Server Protocol client for interacting with LSP servers."""
-
-from __future__ import annotations
-
-import asyncio
 import json
 import logging
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence
+import threading
+import uuid
+from typing import Any, Dict, Optional
 
-from pygls.client import JsonRPCClient
-from pygls.protocol import deserialize_message
-
-from .config import LSPConfig, get_language_config
+from .config import CONFIG
 
 log = logging.getLogger(__name__)
 
+class LSPClient:
+    """A client for communicating with a Language Server Protocol server.
 
-class ChrysalisLSPClient:
-    """A wrapper around pygls.client.JsonRPCClient.
-
-    This client is responsible for starting, communicating with, and shutting down
-    language servers based on the file extension.
+    This client is designed to be language-agnostic by interfacing
+    with various LSP server executables defined in the project's configuration.
+    It handles starting the server, sending requests, and processing responses.
     """
 
-    def __init__(self, file_path: str):
-        self.file_path = file_path
-        self.config: Optional[LSPConfig] = get_language_config(file_path)
-        self._client: Optional[JsonRPCClient] = None
-        self._process: Optional[subprocess.Popen] = None
+    def __init__(self, language: str):
+        """Initializes the LSP client for a specific language.
 
-        if self.config is None:
-            log.warning("Could not find LSP configuration for %s", file_path)
-            return
+        Args:
+            language: The programming language (e.g., 'python', 'typescript').
 
-        self._client = JsonRPCClient(loop=asyncio.new_event_loop())
-        # Start the server process.
+        Raises:
+            ValueError: If the language is not configured in the project.
+        """
+        self.language = language.lower()
         try:
-            # Using list for command avoids shell injection vulnerabilities
-            cmd = self.config.command.split(" ")
+            self.server_cmd = CONFIG['lsp_servers'][self.language]
+        except KeyError:
+            raise ValueError(
+                f"LSP server not configured for language '{self.language}'. "
+                f"Please check your configuration file."
+            )
+
+        self._process: Optional[subprocess.Popen] = None
+        self._init_server()
+        self._sequence_number = 0
+
+    def _init_server(self):
+        """Starts the LSP server as a subprocess."""
+        log.info(f"Starting LSP server for '{self.language}': {' '.join(self.server_cmd)}")
+        try:
+            # Use PIPE to capture stdout and stderr for communication
             self._process = subprocess.Popen(
-                cmd,
+                self.server_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                text=False,  # Work with bytes for proper header handling
             )
-            log.debug("Started LSP server: %s", self.config.command)
         except FileNotFoundError:
-            log.error(
-                "LSP server command not found: %s. Is it installed and in your PATH?",
-                self.config.command,
-            )
-            self._process = None
-            self._client = None
-        except Exception as e:
-            log.error("Failed to start LSP server: %s", e)
-            self._process = None
-            self._client = None
+            log.error(f"LSP server executable not found: {self.server_cmd[0]}")
+            raise
 
-    async def start(self) -> None:
-        """Start the communication with the LSP server."""
-        if not self._client or not self._process:
-            log.error("Client or server process not initialized.")
+        # Initialize the server with the 'initialize' request
+        self._initialize()
+
+    def _send_message(self, message: Dict[str, Any]):
+        """Sends a JSON-RPC message to the LSP server.
+
+        Args:
+            message: The JSON-RPC message to send.
+        """
+        if not self._process or not self._process.stdin:
+            log.error("LSP server process is not running or is not writable.")
             return
 
-        # Connect the client's stdin/stdout to the server's process.
-        await self._client.start_io(self._process.stdin, self._process.stdout)
-
-    async def shutdown(self) -> None:
-        """Stop the LSP server and close the client."""
-        if self._client:
-            await self._client.shutdown()
-        if self._process:
-            self._process.terminate()
-            # Give the process a moment to terminate gracefully
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                log.warning("LSP server did not terminate gracefully, killing it.")
-                self._process.kill()
-
-    async def _request(self, method: str, params: Any) -> Dict[str, Any]:
-        """Helper to send a request to the LSP server."""
-        if not self._client:
-            return {}
-        log.debug("Sending LSP request: %s", method)
-        try:
-            result = await self._client._protocol.request(method, params)
-            return result
-        except Exception as e:
-            log.error("LSP request %s failed: %s", method, e)
-            return {}
-
-    async def get_symbols(self) -> List[Dict[str, Any]]:
-        """Request all document symbols from the server."""
-        if not self.config:
-            return []
+        message_body = json.dumps(message)
+        header = (
+            f"Content-Length: {len(message_body)}\r\n"
+            f"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            f"\r\n"
+        )
+        full_message = header.encode('utf-8') + message_body.encode('utf-8')
         
-        params = {
-            "textDocument": {"uri": f"file://{self.file_path}"}
-        }
-        result = await self._request("textDocument/documentSymbol", params)
-        return result if isinstance(result, list) else []
+        log.debug(f"Sending to LSP server: {message_body}")
+        self._process.stdin.write(full_message)
+        self._process.stdin.flush()
 
-    async def get_references(self, line: int, character: int) -> List[Dict[str, Any]]:
-        """Find all references to the symbol at the given position."""
-        if not self.config:
-            return []
-            
-        params = {
-            "textDocument": {"uri": f"file://{self.file_path}"},
-            "position": {"line": line, "character": character},
-            "context": {"includeDeclaration": True}
-        }
-        result = await self._request("textDocument/references", params)
-        return result if isinstance(result, list) else []
+    def _read_message(self) -> Optional[Dict[str, Any]]:
+        """Reads a JSON-RPC message from the LSP server's stdout."""
+        if not self._process or not self._process.stdout:
+            return None
 
-    async def get_definition(self, line: int, character: int) -> List[Dict[str, Any]]:
-        """Find the definition of the symbol at the given position."""
-        if not self.config:
-            return []
-            
-        params = {
-            "textDocument": {"uri": f"file://{self.file_path}"},
-            "position": {"line": line, "character": character}
-        }
-        result = await self._request("textDocument/definition", params)
-        return result if isinstance(result, list) else [result] if isinstance(result, dict) else []
+        # Read headers to get content length
+        headers = {}
+        while True:
+            line = self._process.stdout.readline()
+            if not line:
+                return None # EOF
+            line = line.decode('utf-8').strip()
+            if line == '':
+                break # End of headers
+            key, value = line.split(": ", 1)
+            headers[key.lower()] = value
 
-    async def open_document(self, source: str) -> None:
-        """Send a textDocument/didOpen notification to the server."""
-        if not self._client or not self.config:
-            return
-            
-        notification = {
-            "method": "textDocument/didOpen",
-            "params": {
+        content_length = int(headers.get('content-length', 0))
+        if content_length == 0:
+            log.warning("Received message with Content-Length of 0.")
+            return None
+
+        # Read the message body
+        content = self._process.stdout.read(content_length).decode('utf-8')
+        log.debug(f"Received from LSP server: {content}")
+        return json.loads(content)
+
+    def _request(self, method: str, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Sends a request to the LSP server and waits for a response.
+
+        Args:
+            method: The LSP method name (e.g., 'textDocument/definition').
+            params: The parameters for the request.
+
+        Returns:
+            The 'result' field from the server's response, or an empty dict
+            if an error occurs.
+        """
+        request_id = str(uuid.uuid4())
+        message = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        }
+        self._send_message(message)
+
+        while True:
+            response = self._read_message()
+            if not response:
+                log.error(f"No response from LSP server for request {request_id}")
+                return {}
+            # Ignore notifications, which do not have an 'id'.
+            if "id" in response and response["id"] == request_id:
+                if "error" in response:
+                    log.error(f"LSP server returned an error: {response['error']}")
+                    return {}
+                return response.get("result", {})
+
+    def _initialize(self):
+        """Sends the 'initialize' request and waits for 'initialized' notification."""
+        # Parameters for the 'initialize' request
+        params = {
+            "processId": None,  # Indicates parent process unknown to server
+            "rootUri": None,    # Let the server assume the current working directory
+            "capabilities": {
                 "textDocument": {
-                    "uri": f"file://{self.file_path}",
-                    "languageId": self.config.language_id,
-                    "version": 1,
-                    "text": source
+                    "definition": {"dynamicRegistration": True},
+                    "references": {"dynamicRegistration": True},
+                    "rename": {"dynamicRegistration": True},
                 }
             }
         }
-        await self._client._protocol.notify(notification["method"], notification["params"])
-
-    async def rename(
-        self, new_name: str, line: int, character: int
-    ) -> Optional[Dict[str, Any]]:
-        """Request a rename operation."""
-        if not self.config:
-            return None
-
-        params = {
-            "textDocument": {"uri": f"file://{self.file_path}"},
-            "position": {"line": line, "character": character},
-            "newName": new_name
+        log.debug("Initializing LSP server connection.")
+        init_result = self._request("initialize", params)
+        if not init_result:
+            raise ConnectionError("Failed to initialize LSP server.")
+        
+        # After initialize response, send 'initialized' notification
+        notification = {
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
         }
-        result = await self._request("textDocument/rename", params)
-        return result
+        self._send_message(notification)
+        log.debug("LSP server connection initialized.")
+
+    def open_document(self, uri: str, language_id: str, content: str):
+        """Notifies the server that a document has been opened.
+        
+        This makes the server aware of the file's content and allows it to
+        provide diagnostics and other features for it.
+
+        Args:
+            uri: The URI of the file (e.g., 'file:///path/to/file.py').
+            language_id: The language identifier (e.g., 'python').
+            content: The full text of the file.
+        """
+        params = {
+            "textDocument": {
+                "uri": uri,
+                "languageId": language_id,
+                "version": 1,
+                "text": content,
+            }
+        }
+        notification = {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": params
+        }
+        self._send_message(notification)
+
+    def get_definition(self, uri: str, line: int, character: int) -> Dict[str, Any]:
+        """Requests the definition of the symbol at a given position.
+        
+        Args:
+            uri: The URI of the document.
+            line: The 0-based line number.
+            character: The 0-based character offset on the line.
+            
+        Returns:
+            A list of Location objects, or an empty list if not found.
+        """
+        params = {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+        }
+        return self._request("textDocument/definition", params)
+
+    def get_references(self, uri: str, line: int, character: int) -> Dict[str, Any]:
+        """Requests all references to the symbol at a given position.
+
+        Args:
+            uri: The URI of the document.
+            line: The 0-based line number.
+            character: The 0-based character offset on the line.
+            
+        Returns:
+            A list of Location objects, or an empty list if not found.
+        """
+        params = {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "context": {"includeDeclaration": True},
+        }
+        return self._request("textDocument/references", params)
+
+    def rename_symbol(self, uri: str, line: int, character: int, new_name: str) -> Dict[str, Any]:
+        """Requests to rename the symbol at a given position.
+
+        Args:
+            uri: The URI of the document.
+            line: The 0-based line number.
+            character: The 0-based character offset on the line.
+            new_name: The new name for the symbol.
+            
+        Returns:
+            A WorkspaceEdit object describing the changes, or an empty dict.
+        """
+        params = {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "newName": new_name,
+        }
+        return self._request("textDocument/rename", params)
+
+    def shutdown(self):
+        """Sends a 'shutdown' request and terminates the server process."""
+        if not self._process:
+            return
+        
+        log.debug("Shutting down LSP server.")
+        self._request("shutdown", {})
+        
+        # After shutdown, send an 'exit' notification to terminate the process.
+        exit_notification = {"jsonrpc": "2.0", "method": "exit", "params": {}}
+        self._send_message(exit_notification)
+        
+        self._process.wait()
+        self._process = None
+        log.debug("LSP server terminated.")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.shutdown()
