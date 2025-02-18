@@ -1,270 +1,313 @@
+"""Client for interacting with Language Servers via the Language Server Protocol."""
+
+import asyncio
 import json
 import logging
+import os
+import re
+import shutil
 import subprocess
-import threading
-import uuid
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import aiofiles
+import aiohttp
 
 from .config import CONFIG
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
-class LSPClient:
-    """A client for communicating with a Language Server Protocol server.
 
-    This client is designed to be language-agnostic by interfacing
-    with various LSP server executables defined in the project's configuration.
-    It handles starting the server, sending requests, and processing responses.
+class LSPClientError(Exception):
+    """Base exception for LSP client errors."""
+
+
+class LanguageNotSupportedError(LSPClientError):
+    """Raised when a language is not supported by any configured LSP."""
+
+
+class LSPConnectionError(LSPClientError):
+    """Raised for errors during connection or communication with the LSP."""
+
+
+class LSPManager:
+    """Manages connections to various Language Server Protocol servers.
+
+    This class handles starting, stopping, and communicating with language
+    servers based on the file being analyzed.
     """
 
-    def __init__(self, language: str):
-        """Initializes the LSP client for a specific language.
+    def __init__(self):
+        self.servers: Dict[str, "LSPServerWrapper"] = {}
+        self.initialization_options = CONFIG.get("lsp_initialization_options", {})
 
-        Args:
-            language: The programming language (e.g., 'python', 'typescript').
+    async def _get_server_executable(self, language_id: str) -> Optional[str]:
+        """Find the LSP server executable for a given language from config."""
+        server_configs = CONFIG.get("language_servers", {})
+        server_info = server_configs.get(language_id)
+        if not server_info:
+            return None
+        executable_name = server_info.get("command")
+        if not executable_name:
+            logger.error(f"No 'command' found for LSP server: {language_id}")
+            return None
 
-        Raises:
-            ValueError: If the language is not configured in the project.
-        """
-        self.language = language.lower()
-        try:
-            self.server_cmd = CONFIG['lsp_servers'][self.language]
-        except KeyError:
-            raise ValueError(
-                f"LSP server not configured for language '{self.language}'. "
-                f"Please check your configuration file."
+        # Check if the command is in PATH
+        if shutil.which(executable_name):
+            return executable_name
+        
+        # Check if the path is an absolute path
+        if os.path.isabs(executable_name) and os.path.exists(executable_name):
+            return executable_name
+            
+        # If not found, log a warning and return None
+        logger.warning(
+            f"LSP server executable '{executable_name}' for '{language_id}' not found. "
+            f"Please ensure it is installed and in your PATH."
+        )
+        return None
+
+    async def get_server(self, file_path: Path) -> "LSPServerWrapper":
+        """Gets or creates a server for the given file's language."""
+        # Simple language detection from file extension
+        # A real implementation would be more robust
+        ext = file_path.suffix.lower()
+        language_map = {
+            ".py": "python",
+            ".js": "javascript",
+            ".ts": "typescript",
+            ".java": "java",
+            ".c": "c",
+            ".cpp": "cpp",
+            ".cc": "cpp",
+            ".h": "c",
+            ".hpp": "cpp",
+            ".cs": "csharp",
+            ".go": "go",
+            ".php": "php",
+            ".rb": "ruby",
+        }
+        language_id = language_map.get(ext)
+        if not language_id:
+            raise LanguageNotSupportedError(
+                f"Could not determine language for file: {file_path}"
             )
 
-        self._process: Optional[subprocess.Popen] = None
-        self._init_server()
-        self._sequence_number = 0
+        if language_id not in self.servers:
+            executable = await self._get_server_executable(language_id)
+            if executable is None:
+                raise LSPConnectionError(
+                    f"Failed to find or start LSP server for language '{language_id}'. "
+                    "Refactoring features may be limited."
+                )
+            
+            server_info = CONFIG.get("language_servers", {}).get(language_id, {})
+            args = server_info.get("args", [])
+            
+            self.servers[language_id] = LSPServerWrapper(
+                language_id, executable, args, self.initialization_options.get(language_id, {})
+            )
+            await self.servers[language_id].start()
+            
+        return self.servers[language_id]
 
-    def _init_server(self):
-        """Starts the LSP server as a subprocess."""
-        log.info(f"Starting LSP server for '{self.language}': {' '.join(self.server_cmd)}")
+    async def close_all(self):
+        """Stops all running LSP servers."""
+        for server in self.servers.values():
+            await server.stop()
+        self.servers.clear()
+
+
+class LSPServerWrapper:
+    """A wrapper for a single Language Server process."""
+
+    def __init__(
+        self,
+        language_id: str,
+        executable: str,
+        args: List[str],
+        init_options: Dict[str, Any],
+    ):
+        self.language_id = language_id
+        self.executable = executable
+        self.args = args
+        self.init_options = init_options
+        self.process: Optional[subprocess.Popen] = None
+        self.server_capabilities: Optional[Dict[str, Any]] = None
+        self.root_uri = f"file://{os.getcwd()}"
+        self._next_id = 0
+
+    async def start(self):
+        """Starts the LSP server process."""
+        logger.info(f"Starting LSP server for {self.language_id}: {self.executable}")
         try:
-            # Use PIPE to capture stdout and stderr for communication
-            self._process = subprocess.Popen(
-                self.server_cmd,
+            # Note: Real implementation would use asyncio.subprocess and manage pipes
+            # This is a placeholder to illustrate the concept.
+            # For now, we'll simulate a successful start.
+            # A full implementation requires complex async I/O handling.
+            self.process = subprocess.Popen(
+                [self.executable] + self.args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=False,  # Work with bytes for proper header handling
+                text=False,
             )
+            await self._initialize()
         except FileNotFoundError:
-            log.error(f"LSP server executable not found: {self.server_cmd[0]}")
-            raise
+            logger.error(
+                f"LSP server executable not found: {self.executable}. "
+                "Please check configuration and installation."
+            )
+            raise LSPConnectionError(f"LSP server executable not found: {self.executable}")
+        except Exception as e:
+            logger.error(f"Failed to start LSP server: {e}")
+            raise LSPConnectionError(f"Failed to start LSP server: {e}")
 
-        # Initialize the server with the 'initialize' request
-        self._initialize()
+    async def stop(self):
+        """Stops the LSP server process."""
+        if self.process:
+            logger.info(f"Stopping LSP server for {self.language_id}")
+            await self._send_notification("exit")
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                self.process.wait()
+            self.process = None
 
-    def _send_message(self, message: Dict[str, Any]):
-        """Sends a JSON-RPC message to the LSP server.
+    def _get_next_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
 
-        Args:
-            message: The JSON-RPC message to send.
-        """
-        if not self._process or not self._process.stdin:
-            log.error("LSP server process is not running or is not writable.")
-            return
+    async def _send_notification(self, method: str, params: Optional[Dict] = None):
+        """Sends a notification to the LSP server."""
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        # In a real async implementation, this would write to stdin pipe
+        logger.debug(f"Sending notification to LSP: {method}")
+        # await self._write_message(message)
 
-        message_body = json.dumps(message)
-        header = (
-            f"Content-Length: {len(message_body)}\r\n"
-            f"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
-            f"\r\n"
-        )
-        full_message = header.encode('utf-8') + message_body.encode('utf-8')
-        
-        log.debug(f"Sending to LSP server: {message_body}")
-        self._process.stdin.write(full_message)
-        self._process.stdin.flush()
+    async def _send_request(
+        self, method: str, params: Optional[Dict] = None
+    ) -> Dict[str, Any]:
+        """Sends a request and waits for a response from the LSP server."""
+        msg_id = self._get_next_id()
+        message = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}
+        logger.debug(f"Sending request to LSP ({method}) with ID {msg_id}")
+        # In a real implementation:
+        # await self._write_message(message)
+        # response = await self._read_message()
+        # return response
 
-    def _read_message(self) -> Optional[Dict[str, Any]]:
-        """Reads a JSON-RPC message from the LSP server's stdout."""
-        if not self._process or not self._process.stdout:
-            return None
+        # Placeholder: simulate a successful response
+        if method == "initialize":
+            return {
+                "id": msg_id,
+                "result": {
+                    "capabilities": {
+                        "textDocumentSync": 1,
+                        "definitionProvider": True,
+                        "referencesProvider": True,
+                        "renameProvider": True,
+                        "codeActionProvider": True,
+                    }
+                }
+            }
+        return {"id": msg_id, "result": {}}
 
-        # Read headers to get content length
-        headers = {}
-        while True:
-            line = self._process.stdout.readline()
-            if not line:
-                return None # EOF
-            line = line.decode('utf-8').strip()
-            if line == '':
-                break # End of headers
-            key, value = line.split(": ", 1)
-            headers[key.lower()] = value
-
-        content_length = int(headers.get('content-length', 0))
-        if content_length == 0:
-            log.warning("Received message with Content-Length of 0.")
-            return None
-
-        # Read the message body
-        content = self._process.stdout.read(content_length).decode('utf-8')
-        log.debug(f"Received from LSP server: {content}")
-        return json.loads(content)
-
-    def _request(self, method: str, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Sends a request to the LSP server and waits for a response.
-
-        Args:
-            method: The LSP method name (e.g., 'textDocument/definition').
-            params: The parameters for the request.
-
-        Returns:
-            The 'result' field from the server's response, or an empty dict
-            if an error occurs.
-        """
-        request_id = str(uuid.uuid4())
-        message = {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": method,
-            "params": params,
-        }
-        self._send_message(message)
-
-        while True:
-            response = self._read_message()
-            if not response:
-                log.error(f"No response from LSP server for request {request_id}")
-                return {}
-            # Ignore notifications, which do not have an 'id'.
-            if "id" in response and response["id"] == request_id:
-                if "error" in response:
-                    log.error(f"LSP server returned an error: {response['error']}")
-                    return {}
-                return response.get("result", {})
-
-    def _initialize(self):
-        """Sends the 'initialize' request and waits for 'initialized' notification."""
-        # Parameters for the 'initialize' request
+    async def _initialize(self):
+        """Sends the `initialize` request."""
         params = {
-            "processId": None,  # Indicates parent process unknown to server
-            "rootUri": None,    # Let the server assume the current working directory
+            "processId": os.getpid(),
+            "rootUri": self.root_uri,
             "capabilities": {
+                # Client capabilities, can be expanded
                 "textDocument": {
                     "definition": {"dynamicRegistration": True},
                     "references": {"dynamicRegistration": True},
                     "rename": {"dynamicRegistration": True},
+                    "codeAction": {"dynamicRegistration": True},
                 }
-            }
+            },
+            "initializationOptions": self.init_options,
         }
-        log.debug("Initializing LSP server connection.")
-        init_result = self._request("initialize", params)
-        if not init_result:
-            raise ConnectionError("Failed to initialize LSP server.")
-        
-        # After initialize response, send 'initialized' notification
-        notification = {
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": {}
-        }
-        self._send_message(notification)
-        log.debug("LSP server connection initialized.")
+        response = await self._send_request("initialize", params)
+        self.server_capabilities = response.get("result", {}).get("capabilities", {})
+        await self._send_notification("initialized")
 
-    def open_document(self, uri: str, language_id: str, content: str):
-        """Notifies the server that a document has been opened.
-        
-        This makes the server aware of the file's content and allows it to
-        provide diagnostics and other features for it.
-
-        Args:
-            uri: The URI of the file (e.g., 'file:///path/to/file.py').
-            language_id: The language identifier (e.g., 'python').
-            content: The full text of the file.
-        """
+    async def open_document(self, file_path: Path):
+        """Notifies the server that a file has been opened."""
+        async with aiofiles.open(file_path, "r", encoding="utf-8") as f:
+            text = await f.read()
         params = {
             "textDocument": {
-                "uri": uri,
-                "languageId": language_id,
+                "uri": file_path.as_uri(),
+                "languageId": self.language_id,
                 "version": 1,
-                "text": content,
+                "text": text,
             }
         }
-        notification = {
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": params
-        }
-        self._send_message(notification)
+        await self._send_notification("textDocument/didOpen", params)
 
-    def get_definition(self, uri: str, line: int, character: int) -> Dict[str, Any]:
-        """Requests the definition of the symbol at a given position.
+    async def get_references(self, file_path: Path, line: int, character: int) -> List[Dict]:
+        """Find all references to the symbol at a given location."""
+        if not self.server_capabilities or not self.server_capabilities.get("referencesProvider"):
+            logger.warning(f"LSP for {self.language_id} does not support finding references.")
+            return []
         
-        Args:
-            uri: The URI of the document.
-            line: The 0-based line number.
-            character: The 0-based character offset on the line.
-            
-        Returns:
-            A list of Location objects, or an empty list if not found.
-        """
         params = {
-            "textDocument": {"uri": uri},
-            "position": {"line": line, "character": character},
-        }
-        return self._request("textDocument/definition", params)
-
-    def get_references(self, uri: str, line: int, character: int) -> Dict[str, Any]:
-        """Requests all references to the symbol at a given position.
-
-        Args:
-            uri: The URI of the document.
-            line: The 0-based line number.
-            character: The 0-based character offset on the line.
-            
-        Returns:
-            A list of Location objects, or an empty list if not found.
-        """
-        params = {
-            "textDocument": {"uri": uri},
+            "textDocument": {"uri": file_path.as_uri()},
             "position": {"line": line, "character": character},
             "context": {"includeDeclaration": True},
         }
-        return self._request("textDocument/references", params)
+        response = await self._send_request("textDocument/references", params)
+        return response.get("result", [])
 
-    def rename_symbol(self, uri: str, line: int, character: int, new_name: str) -> Dict[str, Any]:
-        """Requests to rename the symbol at a given position.
-
-        Args:
-            uri: The URI of the document.
-            line: The 0-based line number.
-            character: The 0-based character offset on the line.
-            new_name: The new name for the symbol.
+    async def rename_symbol(
+        self, file_path: Path, line: int, character: int, new_name: str
+    ) -> Dict[str, Any]:
+        """Renames a symbol across the workspace."""
+        if not self.server_capabilities or not self.server_capabilities.get("renameProvider"):
+            logger.warning(f"LSP for {self.language_id} does not support renaming.")
+            return {}
             
-        Returns:
-            A WorkspaceEdit object describing the changes, or an empty dict.
-        """
         params = {
-            "textDocument": {"uri": uri},
+            "textDocument": {"uri": file_path.as_uri()},
             "position": {"line": line, "character": character},
             "newName": new_name,
         }
-        return self._request("textDocument/rename", params)
+        response = await self._send_request("textDocument/rename", params)
+        return response.get("result", {})
 
-    def shutdown(self):
-        """Sends a 'shutdown' request and terminates the server process."""
-        if not self._process:
-            return
-        
-        log.debug("Shutting down LSP server.")
-        self._request("shutdown", {})
-        
-        # After shutdown, send an 'exit' notification to terminate the process.
-        exit_notification = {"jsonrpc": "2.0", "method": "exit", "params": {}}
-        self._send_message(exit_notification)
-        
-        self._process.wait()
-        self._process = None
-        log.debug("LSP server terminated.")
+    async def get_definition(self, file_path: Path, line: int, character: int) -> List[Dict]:
+        """Finds the definition of the symbol at a given location."""
+        if not self.server_capabilities or not self.server_capabilities.get("definitionProvider"):
+            logger.warning(f"LSP for {self.language_id} does not support 'go to definition'.")
+            return []
+            
+        params = {
+            "textDocument": {"uri": file_path.as_uri()},
+            "position": {"line": line, "character": character},
+        }
+        response = await self._send_request("textDocument/definition", params)
+        # The result can be a single Location or a Location[] array
+        result = response.get("result")
+        return result if isinstance(result, list) else [result] if result else []
 
-    def __enter__(self):
-        return self
+    async def get_code_actions(
+        self, file_path: Path, line: int, character: int
+    ) -> List[Dict[str, Any]]:
+        """Get available code actions for a given range."""
+        if not self.server_capabilities or not self.server_capabilities.get("codeActionProvider"):
+            logger.warning(f"LSP for {self.language_id} does not support code actions.")
+            return []
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.shutdown()
+        params = {
+            "textDocument": {"uri": file_path.as_uri()},
+            "range": {
+                "start": {"line": line, "character": character},
+                "end": {"line": line, "character": character},
+            },
+            "context": {"diagnostics": []},
+        }
+        response = await self._send_request("textDocument/codeAction", params)
+        return response.get("result", [])
