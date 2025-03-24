@@ -1,106 +1,80 @@
-"""Core refactoring logic for applying transformations."""
+"""Core refactoring orchestration logic."""
 
 import logging
-from pathlib import Path
-from typing import Dict, List, Optional, Union
+import subprocess
+from typing import List, Dict, Optional
 
-from chrysalis.analysis import analyze_dependencies, RefactorAction
-from chrysalis.git_utils import create_commit
-from chrysalis.lsp_client import LSPClient
+from .config import Config
+from .git_utils import GitUtils
+from .analysis import AnalysisEngine
+from .lsp_client import LspClient
 
 log = logging.getLogger(__name__)
 
 
-class RefactorEngine:
-    """The engine that executes refactoring actions."""
+class Refactor:
+    """Orchestrates the refactoring process."""
 
-    def __init__(
-        self,
-        repo_path: Path,
-        lsp_client: LSPClient,
-    ):
-        self.repo_path = repo_path
-        self.lsp_client = lsp_client
+    def __init__(self, config: Config):
+        self.config = config
+        self.git = GitUtils()
+        self.analysis = AnalysisEngine(config)
+        self.lsp = LspClient()
 
-    def _execute_action(self, action: RefactorAction) -> bool:
-        """Executes a single refactoring action via the LSP."""
-        log.info(
-            "Applying '%s' to '%s'",
-            action.action_type,
-            action.file_path.relative_to(self.repo_path),
-        )
-        # In a real implementation, this would call the correct LSP method
-        # like textDocument/rename, textDocument/codeAction, etc.
-        # For now, we'll simulate success.
-        # actual_changes = self.lsp_client.apply_refactor(action)
-        # ...
+    def _take_snapshot(self) -> None:
+        """Creates a pre-refactor git snapshot for rollback."""
+        log.info("Creating pre-refactor snapshot...")
+        message = "chrysalis: snapshot before automatic refactor"
+        try:
+            self.git.commit(message=message, allow_empty=True)
+        except subprocess.CalledProcessError as e:
+            log.error("Failed to create git snapshot: %s", e)
+            # Decide if we should abort or continue
+
+    def preview_changes(self, target: str, transformation: str, **kwargs) -> str:
+        """Generates a unified diff of planned changes."""
+        log.info("Generating preview for transformation '%s' on '%s'", transformation, target)
+        plan = self._create_refactor_plan(target, transformation, **kwargs)
+        # The core of this function will involve using the diff library.
+        # Placeholder for now.
+        return "--- a/example.py\n+++ b/example.py\n@@ -1,1 +1,1 @@\n-old_code\n+new_code"
+
+    def execute(self, target: str, transformation: str, **kwargs) -> bool:
+        """Executes a refactoring transformation."""
+        # Plan is a list of (file_path, edits) tuples
+        plan = self._create_refactor_plan(target, transformation, **kwargs)
+        if not plan:
+            log.warning("Refactor plan is empty. Nothing to do.")
+            return False
+
+        if self.config.snapshot_before_refactor:
+            self._take_snapshot()
+
+        # Apply edits to the plan
+        # This will likely involve applying edits via the LSP client
+        # and writing files.
+        log.info("Executing refactor plan...")
+        for file_path, edits in plan.items():
+            log.debug("Applying %d edits to %s", len(edits), file_path)
+            # self.lsp.apply_edits(file_path, edits)
+            # with open(file_path, 'w') as f: f.write(new_content)
+
         return True
 
-    def execute(
-        self,
-        actions: List[RefactorAction],
-        commit_message: str,
-        preview: bool = False,
-        snapshot: bool = True,
-    ) -> Dict[str, bool]:
-        """
-        Executes a list of refactoring actions.
+    def _create_refactor_plan(self, target: str, transformation: str, **kwargs) -> Dict[str, List]:
+        """Creates a plan of changes to be made."""
+        log.info("Creating refactor plan...")
+        # This is the core logic that will use the analysis engine and LSP client.
+        # It will identify the target, collect the required edits from the LSP,
+        # and return a structured plan.
+        # Placeholder for now.
+        return {"example.py": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "def"}]}
 
-        Args:
-            actions: A list of RefactorAction objects to apply.
-            commit_message: The message for the snapshot commit.
-            preview: If True, only generate a diff without applying changes.
-            snapshot: If True, create a git commit before applying changes.
-
-        Returns:
-            A dictionary mapping file paths to a boolean indicating
-            if the refactoring was successful for that file.
-        """
-        log.info("Starting refactoring process with %d actions.", len(actions))
-        results: Dict[str, bool] = {}
-
-        # 1. Analyze impact if actions aren't pre-analyzed
-        # This is a placeholder, as actions are assumed to be pre-analyzed for now.
-        log.debug("Performing dependency analysis...")
-        impacted_files = analyze_dependencies(
-            [Path(a.file_path) for a in actions], self.repo_path
-        )
-        log.info("Refactoring will impact %d files.", len(impacted_files))
-
-        # 2. Generate preview diff if requested
-        if preview:
-            log.warning("Preview mode is not yet fully implemented.")
-            # TODO: Implement unified diff generation from planned changes
-            return {str(action.file_path): True for action in actions}
-
-        # 3. Create snapshot for rollback
-        if snapshot:
-            try:
-                create_commit(self.repo_path, commit_message)
-                log.info("Created snapshot commit for rollback.")
-            except Exception as e:
-                log.error("Failed to create snapshot commit: %s", e)
-                # Decide if we should abort or proceed without snapshot
-
-        # 4. Execute the actions
-        for action in actions:
-            try:
-                success = self._execute_action(action)
-                results[str(action.file_path)] = success
-                if not success:
-                    log.error(
-                        "Failed to apply action %s to %s",
-                        action.action_type,
-                        action.file_path,
-                    )
-            except Exception as e:
-                log.error(
-                    "Exception applying action %s to %s: %s",
-                    action.action_type,
-                    action.file_path,
-                    e,
-                )
-                results[str(action.file_path)] = False
-
-        log.info("Refactoring complete. Results: %s", results)
-        return results
+    def rollback(self) -> None:
+        """Rolls back to the last chrysalis snapshot."""
+        log.info("Rolling back to last chrysalis snapshot...")
+        try:
+            self.git.reset_hard(target="HEAD~1")
+        except subprocess.CalledProcessError as e:
+            log.error("Failed to rollback: %s", e)
+            raise
