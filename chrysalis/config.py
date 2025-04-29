@@ -1,71 +1,85 @@
-"""Configuration management for Chrysalis."""
-
-import logging
+import os
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
-import yaml
-
-log = logging.getLogger(__name__)
-
-# Define constants for built-in refactoring actions
-REFACTOR_RENAME = "rename"
-REFACTOR_EXTRACT_METHOD = "extract_method"
-REFACTOR_EXTRACT_VARIABLE = "extract_variable"
-
-SUPPORTED_ACTIONS = {
-    REFACTOR_RENAME,
-    REFACTOR_EXTRACT_METHOD,
-    REFACTOR_EXTRACT_VARIABLE,
-}
-
-DEFAULT_CONFIG = {
-    "git": {
-        "snapshot_on_refactor": True,
-    },
-    "preview": {
-        "enabled_by_default": False,
-    },
-}
+try:
+    from pydantic import BaseModel, Field, validator
+except ImportError:
+    print("Warning: pydantic not installed. Using a basic config model without validation.")
+    BaseModel = object
+    Field = lambda default=..., **kwargs: default # type: ignore
+    validator = lambda *args, **kwargs: lambda func: func # type: ignore
 
 
-class Config:
-    """Manages configuration for the Chrysalis tool."""
+class LspServerConfig(BaseModel):
+    """Configuration for a single language server."""
+    command: List[str] = Field(..., description="The command to start the language server.")
+    # Add other potential LSP server configurations like initialization_options, etc.
+    # initialization_options: Optional[Dict[str, Any]] = None
 
-    def __init__(self, config_path: Optional[Path] = None):
-        self.config_path = config_path or Path.cwd() / ".chrysalis.yml"
-        self._config: Dict = self._load_config()
 
-    def _load_config(self) -> Dict:
-        """Loads configuration from a YAML file, falling back to defaults."""
-        if not self.config_path.exists():
-            log.debug(
-                "Config file not found at %s. Using defaults.", self.config_path
-            )
-            return DEFAULT_CONFIG
+class Config(BaseModel):
+    """Main configuration model for Chrysalis."""
+    # General settings can be added here
+    # e.g., default_refactor_policy: str = "interactive"
+    
+    language_servers: Dict[str, LspServerConfig] = Field(
+        default_factory=dict,
+        description="Mapping of language IDs to their server configurations."
+    )
 
+    @validator('language_servers', pre=True, each_item=True)
+    def validate_server_config(cls, v: Any):
+        if isinstance(v, list):
+            return LspServerConfig(command=v)
+        if isinstance(v, dict) and 'command' in v:
+             return LspServerConfig(**v)
+        raise ValueError("LSP server config must be a list of command strings or a dict with a 'command' key.")
+
+
+def load_config(project_path: str) -> Config:
+    """
+    Loads configuration from .chrysalis.json or .chrysalis.yaml in the project root.
+    
+    This function looks for a configuration file (e.g., .chrysalis.json or .chrysalis.yaml)
+    in the given project directory. If found, it parses the file and returns a Config
+    object. If not found, it returns a default Config object.
+    
+    Args:
+        project_path: The absolute path to the project's root directory.
+        
+    Returns:
+        A populated Config instance.
+    """
+    path = Path(project_path)
+    config_file = None
+    
+    # Look for JSON config
+    if (path / '.chrysalis.json').exists():
+        config_file = path / '.chrysalis.json'
+    # Look for YAML config
+    elif (path / '.chrysalis.yaml').exists():
+        config_file = path / '.chrysalis.yaml'
+
+    if config_file:
+        print(f"Loading config from {config_file}")
         try:
-            with open(self.config_path, "r") as f:
-                user_config = yaml.safe_load(f) or {}
-            # Merge user config with defaults, giving precedence to user
-            merged_config = {**DEFAULT_CONFIG, **user_config}
-            log.info("Loaded configuration from %s", self.config_path)
-            return merged_config
-        except Exception as e:
-            log.warning(
-                "Error loading config file %s: %s. Using defaults.",
-                self.config_path,
-                e,
-            )
-            return DEFAULT_CONFIG
-
-    def get(self, key: str, default: Optional = None):
-        """Gets a configuration value using dot notation."""
-        keys = key.split(".")
-        value = self._config
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
+            if config_file.suffix == '.json':
+                import json
+                data = json.loads(config_file.read_text())
+            elif config_file.suffix in ['.yaml', '.yml']:
+                import yaml
+                data = yaml.safe_load(config_file.read_text())
             else:
-                return default
-        return value
+                # Should not happen
+                data = {}
+            return Config(**data)
+        except ImportError as e:
+            print(f"Error: Could not import a required dependency for parsing config file: {e}")
+            print("Please install 'pyyaml' for YAML support or ensure JSON is valid.")
+        except Exception as e:
+            print(f"Warning: Could not parse config file {config_file}: {e}. Using defaults.")
+            # Fallback to default config
+
+    print("No .chrysalis.json or .chrysalis.yaml found. Using default configuration.")
+    return Config()
